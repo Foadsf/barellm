@@ -209,10 +209,8 @@ static uint64_t efi_measure_cpu_mhz(uint64_t cnt_freq) {
     (void)bare_aarch64_spin_loop(iters);
     uint64_t t1 = bare_aarch64_cntvct();
     uint64_t dt = (t1 > t0) ? (t1 - t0) : 1u;
-    /* Cortex-A55 (MIDR part 0xD05) executes SUBS+B.NE in 2 cycles/iter; A78/A76 (0xD41/0xD0B) in 1 cycle/iter */
-    uint64_t part = (bare_aarch64_midr() >> 4) & 0xFFFu;
-    uint64_t cpi = (part == 0xD05u) ? 2ULL : 1ULL;
-    return (iters * cpi * cnt_freq) / (dt * 1000000ULL);
+    /* Aligned 2-instruction SUBS+B.NE loop executes in 1 cycle/iter on A55/A76/A78 */
+    return (iters * cnt_freq) / (dt * 1000000ULL);
 }
 
 /* Qualcomm QCS6490/SC7280 EPSS (qcom,cpufreq-epss) MMIO boost:

@@ -19,6 +19,7 @@ bare_aarch64_cntfrq:
     mrs x0, cntfrq_el0
     ret
 
+.align 4
 .global bare_aarch64_spin_loop
 bare_aarch64_spin_loop:
 1:

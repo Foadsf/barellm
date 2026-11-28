@@ -40,11 +40,14 @@ struct efi_file_s {
     efi_status_t (EFIAPI *open)(efi_file_t *self, efi_file_t **new_h, const uint16_t *name,
                                 uint64_t mode, uint64_t attrs);
     efi_status_t (EFIAPI *close)(efi_file_t *self);
-    void *del;
+    efi_status_t (EFIAPI *del)(efi_file_t *self);
     efi_status_t (EFIAPI *read)(efi_file_t *self, uint64_t *buf_size, void *buf);
-    void *write;
+    efi_status_t (EFIAPI *write)(efi_file_t *self, uint64_t *buf_size, const void *buf);
     efi_status_t (EFIAPI *get_pos)(efi_file_t *self, uint64_t *pos);
     efi_status_t (EFIAPI *set_pos)(efi_file_t *self, uint64_t pos);
+    void *get_info;
+    void *set_info;
+    efi_status_t (EFIAPI *flush)(efi_file_t *self);
 };
 
 typedef struct {
@@ -95,9 +98,19 @@ typedef struct {
 void *memset(void *dst, int c, size_t n) { bare_memset(dst, (uint8_t)c, n); return dst; }
 void *memcpy(void *dst, const void *src, size_t n) { bare_memcpy(dst, src, n); return dst; }
 
+static uint8_t g_log_buf[16384];
+static size_t  g_log_len = 0u;
+
+static void log_append_byte(uint8_t b) {
+    if (g_log_len < sizeof(g_log_buf)) {
+        g_log_buf[g_log_len++] = b;
+    }
+}
+
 static void efi_puts(efi_text_out_t *con, const char *s) {
     uint16_t buf[2] = { 0u, 0u };
     for (size_t i = 0; s[i] != '\0'; ++i) {
+        log_append_byte((uint8_t)s[i]);
         if (s[i] == '\n') { buf[0] = (uint16_t)'\r'; con->output_string(con, buf); }
         buf[0] = (uint16_t)(uint8_t)s[i];
         con->output_string(con, buf);
@@ -107,9 +120,29 @@ static void efi_puts(efi_text_out_t *con, const char *s) {
 static void efi_put_bytes(efi_text_out_t *con, const uint8_t *s, uint32_t n) {
     uint16_t buf[2] = { 0u, 0u };
     for (uint32_t i = 0; i < n; ++i) {
+        log_append_byte(s[i]);
         if (s[i] == '\n') { buf[0] = (uint16_t)'\r'; con->output_string(con, buf); }
         buf[0] = (uint16_t)s[i];
         con->output_string(con, buf);
+    }
+}
+
+static void efi_write_log_file(efi_file_t *root) {
+    if (!root || g_log_len == 0u) return;
+    const uint16_t log_name[] = {
+        '\\','b','a','r','e','l','l','m','_','r','u','n','.','l','o','g', 0
+    };
+    efi_file_t *old_f = NULL;
+    if (root->open(root, &old_f, log_name, 3u, 0u) == 0u && old_f) {
+        old_f->del(old_f);
+    }
+    efi_file_t *lf = NULL;
+    const uint64_t mode_rwc = 0x8000000000000003ULL; /* READ | WRITE | CREATE */
+    if (root->open(root, &lf, log_name, mode_rwc, 0u) == 0u && lf) {
+        uint64_t sz = (uint64_t)g_log_len;
+        lf->write(lf, &sz, g_log_buf);
+        lf->flush(lf);
+        lf->close(lf);
     }
 }
 
@@ -207,7 +240,8 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
 
     if (!file) {
         efi_puts(con, "ERR: \\model.bllm not found on any UEFI volume\n");
-        for (;;) bs->stall(1000000u);
+        bs->stall(5000000u);
+        return 0u;
     }
 
     uint64_t fsize = 0u;
@@ -222,7 +256,11 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     uint64_t weight_pages = (fsize + 4095u) / 4096u;
     if (bs->allocate_pages(0u, 2u, weight_pages, &weight_addr) != 0u) {
         efi_puts(con, "\nERR: AllocatePages(weights) failed\n");
-        for (;;) bs->stall(1000000u);
+        file->close(file);
+        efi_write_log_file(root);
+        root->close(root);
+        bs->stall(5000000u);
+        return 0u;
     }
 
     uint64_t done = 0u;
@@ -235,7 +273,11 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         if (file->read(file, &got, (uint8_t *)(uintptr_t)weight_addr + done) != 0u || got == 0u) {
             efi_puts(con, "\nERR: File read failed at byte "); efi_put_u64(con, done);
             efi_puts(con, "\n");
-            for (;;) bs->stall(1000000u);
+            file->close(file);
+            efi_write_log_file(root);
+            root->close(root);
+            bs->stall(5000000u);
+            return 0u;
         }
         done += got;
         while (done >= next_dot) {
@@ -245,14 +287,16 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     }
     efi_puts(con, " ok\n");
     file->close(file);
-    root->close(root);
 
     bare_config_t peek_cfg;
     size_t arena_bytes = 0u;
     if (bare_header_peek((const uint8_t *)(uintptr_t)weight_addr, (size_t)fsize,
                          &peek_cfg, &arena_bytes) != BARE_OK) {
         efi_puts(con, "ERR: Invalid \\model.bllm header\n");
-        for (;;) bs->stall(1000000u);
+        efi_write_log_file(root);
+        root->close(root);
+        bs->stall(5000000u);
+        return 0u;
     }
     efi_puts(con, "[INFO] Model: layers="); efi_put_u64(con, peek_cfg.n_layers);
     efi_puts(con, " dim="); efi_put_u64(con, peek_cfg.dim);
@@ -264,7 +308,10 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     uint64_t arena_pages = ((uint64_t)arena_bytes + 4095u) / 4096u;
     if (bs->allocate_pages(0u, 2u, arena_pages, &arena_addr) != 0u) {
         efi_puts(con, "ERR: AllocatePages(arena) failed\n");
-        for (;;) bs->stall(1000000u);
+        efi_write_log_file(root);
+        root->close(root);
+        bs->stall(5000000u);
+        return 0u;
     }
 
     bare_pal_t pal;
@@ -286,7 +333,10 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     bare_engine_t eng;
     if (bare_engine_init(&eng, &pal, &be) != BARE_OK) {
         efi_puts(con, "ERR: bare_engine_init failed\n");
-        for (;;) bs->stall(1000000u);
+        efi_write_log_file(root);
+        root->close(root);
+        bs->stall(5000000u);
+        return 0u;
     }
 
     bare_tokenizer_t tok;
@@ -344,6 +394,9 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
 #else
     efi_puts(con, "\n");
 #endif
-    efi_puts(con, "Done. Remove SD card and power-cycle to return to Linux.\n");
-    for (;;) bs->stall(1000000u);
+    efi_puts(con, "Done. Log saved to \\barellm_run.log. Returning to UEFI in 5s...\n");
+    efi_write_log_file(root);
+    root->close(root);
+    bs->stall(5000000u);
+    return 0u;
 }

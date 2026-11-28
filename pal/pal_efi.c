@@ -57,13 +57,21 @@ typedef struct {
     void *fn0, *fn1;
     efi_status_t (EFIAPI *allocate_pages)(uint32_t type, uint32_t mem_type,
                                           uint64_t pages, uint64_t *memory);
-    void *fn3, *fn4, *fn5, *fn6, *fn7, *fn8, *fn9, *fn10, *fn11, *fn12;
-    void *fn13, *fn14, *fn15, *fn16, *fn17, *fn18, *fn19, *fn20, *fn21;
+    void *fn3, *fn4, *fn5;
+    efi_status_t (EFIAPI *free_pool)(void *buf);
+    void *fn7, *fn8, *fn9, *fn10, *fn11, *fn12;
+    void *fn13, *fn14, *fn15;
+    efi_status_t (EFIAPI *handle_protocol)(efi_handle_t handle, const efi_guid_t *guid,
+                                           void **iface);
+    void *fn17, *fn18, *fn19, *fn20, *fn21;
     void *fn22, *fn23, *fn24, *fn25, *fn26, *fn27;
     efi_status_t (EFIAPI *stall)(uint64_t microseconds);
     efi_status_t (EFIAPI *set_watchdog)(uint64_t timeout, uint64_t code,
                                         uint64_t data_size, uint16_t *data);
-    void *fn30, *fn31, *fn32, *fn33, *fn34, *fn35, *fn36;
+    void *fn30, *fn31, *fn32, *fn33, *fn34, *fn35;
+    efi_status_t (EFIAPI *locate_handle_buffer)(uint32_t search_type, const efi_guid_t *guid,
+                                                void *search_key, uint64_t *n_handles,
+                                                efi_handle_t **handles);
     efi_status_t (EFIAPI *locate_protocol)(const efi_guid_t *guid, void *reg, void **iface);
 } efi_boot_services_t;
 
@@ -76,6 +84,13 @@ typedef struct {
     void *rt_services;
     efi_boot_services_t *bs;
 } efi_system_table_t;
+
+typedef struct {
+    uint32_t revision;
+    efi_handle_t parent_handle;
+    efi_system_table_t *system_table;
+    efi_handle_t device_handle;
+} efi_loaded_image_t;
 
 void *memset(void *dst, int c, size_t n) { bare_memset(dst, (uint8_t)c, n); return dst; }
 void *memcpy(void *dst, const void *src, size_t n) { bare_memcpy(dst, src, n); return dst; }
@@ -113,8 +128,27 @@ static void efi_putc_cb(void *vctx, char c) {
     efi_puts((efi_text_out_t *)vctx, s);
 }
 
+static efi_file_t *efi_try_open_model(efi_boot_services_t *bs, efi_handle_t dev_handle,
+                                      const efi_guid_t *sfs_guid, const uint16_t *fname,
+                                      efi_file_t **root_out) {
+    void *sfs_raw = NULL;
+    if (bs->handle_protocol(dev_handle, sfs_guid, &sfs_raw) != 0u || !sfs_raw) {
+        return NULL;
+    }
+    efi_sfs_t *sfs = (efi_sfs_t *)sfs_raw;
+    efi_file_t *root = NULL, *file = NULL;
+    if (sfs->open_volume(sfs, &root) != 0u || !root) {
+        return NULL;
+    }
+    if (root->open(root, &file, fname, 1u, 0u) != 0u || !file) {
+        root->close(root);
+        return NULL;
+    }
+    *root_out = root;
+    return file;
+}
+
 efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
-    (void)image;
     efi_boot_services_t *bs = st->bs;
     efi_text_out_t *con = st->con_out;
 
@@ -122,41 +156,57 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     efi_puts(con, "BareLLM v0.2 UEFI (Freestanding ISO C99)\n");
 
 #ifdef BARE_EFI_HAS_AARCH64_ASM
+    uint64_t cnt_freq = bare_aarch64_cntfrq();
     /* VER-03: Audit EDK2 boot CPU frequency via CNTVCT_EL0 / CNTFRQ_EL0 */
     {
-        uint64_t freq = bare_aarch64_cntfrq();
         uint64_t iters = 50000000ULL;
         uint64_t t0 = bare_aarch64_cntvct();
         (void)bare_aarch64_spin_loop(iters);
         uint64_t t1 = bare_aarch64_cntvct();
         uint64_t dt = (t1 > t0) ? (t1 - t0) : 1u;
         /* Each spin iteration executes 1 dependent SUBS + B.NE (~1 cycle on A78/A76) */
-        uint64_t est_mhz = (iters * freq) / (dt * 1000000ULL);
-        efi_puts(con, "[VER-03] CNTFRQ_EL0="); efi_put_u64(con, freq);
+        uint64_t est_mhz = (iters * cnt_freq) / (dt * 1000000ULL);
+        efi_puts(con, "[VER-03] CNTFRQ_EL0="); efi_put_u64(con, cnt_freq);
         efi_puts(con, " Hz | Est. CPU Clock="); efi_put_u64(con, est_mhz);
         efi_puts(con, " MHz\n");
     }
 #endif
 
+    const efi_guid_t loaded_image_guid = {
+        0x5b1b31a1u, 0x9562u, 0x11d2u,
+        { 0x8eu, 0x3fu, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu }
+    };
     const efi_guid_t sfs_guid = {
-        0x0964e5b22u, 0x6459u, 0x11d2u,
+        0x964e5b22u, 0x6459u, 0x11d2u,
         { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu }
     };
-    void *sfs_raw = NULL;
-    if (bs->locate_protocol(&sfs_guid, NULL, &sfs_raw) != 0u || !sfs_raw) {
-        efi_puts(con, "ERR: SimpleFileSystemProtocol not found\n");
-        for (;;) bs->stall(1000000u);
-    }
-    efi_sfs_t *sfs = (efi_sfs_t *)sfs_raw;
+    const uint16_t fname[] = { '\\','m','o','d','e','l','.','b','l','l','m', 0 };
+
     efi_file_t *root = NULL, *file = NULL;
-    if (sfs->open_volume(sfs, &root) != 0u) {
-        efi_puts(con, "ERR: OpenVolume failed\n");
-        for (;;) bs->stall(1000000u);
+
+    /* Prefer the exact ESP/partition this BOOTAA64.EFI was launched from */
+    void *li_raw = NULL;
+    if (bs->handle_protocol(image, &loaded_image_guid, &li_raw) == 0u && li_raw) {
+        efi_loaded_image_t *li = (efi_loaded_image_t *)li_raw;
+        if (li->device_handle) {
+            file = efi_try_open_model(bs, li->device_handle, &sfs_guid, fname, &root);
+        }
     }
 
-    const uint16_t fname[] = { '\\','m','o','d','e','l','.','b','l','l','m', 0 };
-    if (root->open(root, &file, fname, 1u, 0u) != 0u) {
-        efi_puts(con, "ERR: \\model.bllm not found on ESP\n");
+    /* Fallback: scan all SimpleFileSystem volumes (multi-disk UFS + SD/USB safe) */
+    if (!file) {
+        uint64_t n_handles = 0u;
+        efi_handle_t *handles = NULL;
+        if (bs->locate_handle_buffer(2u, &sfs_guid, NULL, &n_handles, &handles) == 0u && handles) {
+            for (uint64_t i = 0u; i < n_handles && !file; ++i) {
+                file = efi_try_open_model(bs, handles[i], &sfs_guid, fname, &root);
+            }
+            bs->free_pool(handles);
+        }
+    }
+
+    if (!file) {
+        efi_puts(con, "ERR: \\model.bllm not found on any UEFI volume\n");
         for (;;) bs->stall(1000000u);
     }
 
@@ -165,14 +215,35 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     file->get_pos(file, &fsize);
     file->set_pos(file, 0u);
 
+    efi_puts(con, "[INFO] Found \\model.bllm ("); efi_put_u64(con, fsize);
+    efi_puts(con, " bytes). Reading");
+
     uint64_t weight_addr = 0u;
     uint64_t weight_pages = (fsize + 4095u) / 4096u;
     if (bs->allocate_pages(0u, 2u, weight_pages, &weight_addr) != 0u) {
-        efi_puts(con, "ERR: AllocatePages(weights) failed\n");
+        efi_puts(con, "\nERR: AllocatePages(weights) failed\n");
         for (;;) bs->stall(1000000u);
     }
-    uint64_t to_read = fsize;
-    file->read(file, &to_read, (void *)(uintptr_t)weight_addr);
+
+    uint64_t done = 0u;
+    uint64_t dot_step = 32u * 1024u * 1024u;
+    uint64_t next_dot = dot_step;
+    while (done < fsize) {
+        uint64_t chunk = fsize - done;
+        if (chunk > (4u * 1024u * 1024u)) chunk = 4u * 1024u * 1024u;
+        uint64_t got = chunk;
+        if (file->read(file, &got, (uint8_t *)(uintptr_t)weight_addr + done) != 0u || got == 0u) {
+            efi_puts(con, "\nERR: File read failed at byte "); efi_put_u64(con, done);
+            efi_puts(con, "\n");
+            for (;;) bs->stall(1000000u);
+        }
+        done += got;
+        while (done >= next_dot) {
+            efi_puts(con, ".");
+            next_dot += dot_step;
+        }
+    }
+    efi_puts(con, " ok\n");
     file->close(file);
     root->close(root);
 
@@ -183,6 +254,11 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         efi_puts(con, "ERR: Invalid \\model.bllm header\n");
         for (;;) bs->stall(1000000u);
     }
+    efi_puts(con, "[INFO] Model: layers="); efi_put_u64(con, peek_cfg.n_layers);
+    efi_puts(con, " dim="); efi_put_u64(con, peek_cfg.dim);
+    efi_puts(con, " vocab="); efi_put_u64(con, peek_cfg.vocab_size);
+    efi_puts(con, " arena="); efi_put_u64(con, (uint64_t)arena_bytes);
+    efi_puts(con, " B\n");
 
     uint64_t arena_addr = 0u;
     uint64_t arena_pages = ((uint64_t)arena_bytes + 4095u) / 4096u;
@@ -217,23 +293,57 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     int has_tok = (eng.model.tok_blob && eng.model.tok_bytes > 0u &&
                    bare_tok_init(&tok, &pal.work_arena, eng.model.tok_blob, eng.model.tok_bytes) == BARE_OK);
 
-    efi_puts(con, "Loaded \\model.bllm. Generating 16 greedy steps:\n");
-    uint32_t tok_id = 1u;
-    if (!has_tok) efi_puts(con, "tokens:");
-    for (uint32_t pos = 0; pos < 16u; ++pos) {
-        uint32_t next_tok = 0u;
-        bare_engine_forward(&eng, tok_id, pos, &next_tok);
+    uint32_t pos = 0u;
+    uint32_t next_tok = 1u;
+    uint32_t gen_steps = 16u;
+
+    if (has_tok) {
+        const char *prompt = "The capital of France is";
+        size_t plen = 0u;
+        while (prompt[plen] != '\0') ++plen;
+        uint32_t prompt_ids[64];
+        size_t n_prompt = bare_tok_encode(&tok, (const uint8_t *)prompt, plen, prompt_ids, 64u);
+        efi_puts(con, "Prompt ("); efi_put_u64(con, (uint64_t)n_prompt);
+        efi_puts(con, " tokens): "); efi_puts(con, prompt);
+        for (size_t i = 0u; i < n_prompt; ++i) {
+            bare_engine_forward(&eng, prompt_ids[i], pos++, &next_tok);
+        }
+        gen_steps = 24u;
+    } else {
+        efi_puts(con, "Loaded \\model.bllm. Generating 16 greedy steps:\ntokens:");
+    }
+
+#ifdef BARE_EFI_HAS_AARCH64_ASM
+    uint64_t t_gen0 = bare_aarch64_cntvct();
+#endif
+    uint32_t produced = 0u;
+    for (uint32_t step = 0u; step < gen_steps; ++step) {
+        uint32_t cur = next_tok;
         if (has_tok) {
-            if (next_tok == tok.eos_id) break;
+            if (cur == tok.eos_id) break;
             uint32_t dlen = 0u;
-            const uint8_t *piece = bare_tok_decode(&tok, next_tok, &dlen);
+            const uint8_t *piece = bare_tok_decode(&tok, cur, &dlen);
             if (piece && dlen > 0u) efi_put_bytes(con, piece, dlen);
+            produced++;
+            if (step + 1u < gen_steps) {
+                bare_engine_forward(&eng, cur, pos++, &next_tok);
+            }
         } else {
+            bare_engine_forward(&eng, cur, pos++, &next_tok);
             efi_puts(con, " ");
             efi_put_u64(con, next_tok);
+            produced++;
         }
-        tok_id = next_tok;
     }
-    efi_puts(con, "\nDone.\n");
+#ifdef BARE_EFI_HAS_AARCH64_ASM
+    uint64_t t_gen1 = bare_aarch64_cntvct();
+    uint64_t gen_ms = (cnt_freq > 0u) ? (((t_gen1 - t_gen0) * 1000ULL) / cnt_freq) : 0u;
+    efi_puts(con, "\n[PERF] Generated "); efi_put_u64(con, produced);
+    efi_puts(con, " tokens in "); efi_put_u64(con, gen_ms);
+    efi_puts(con, " ms\n");
+#else
+    efi_puts(con, "\n");
+#endif
+    efi_puts(con, "Done. Remove SD card and power-cycle to return to Linux.\n");
     for (;;) bs->stall(1000000u);
 }

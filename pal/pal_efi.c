@@ -241,7 +241,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     if (!file) {
         efi_puts(con, "ERR: \\model.bllm not found on any UEFI volume\n");
         bs->stall(5000000u);
-        return 0u;
+        return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
     }
 
     uint64_t fsize = 0u;
@@ -260,7 +260,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         efi_write_log_file(root);
         root->close(root);
         bs->stall(5000000u);
-        return 0u;
+        return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
     }
 
     uint64_t done = 0u;
@@ -277,7 +277,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
             efi_write_log_file(root);
             root->close(root);
             bs->stall(5000000u);
-            return 0u;
+            return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
         }
         done += got;
         while (done >= next_dot) {
@@ -296,7 +296,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         efi_write_log_file(root);
         root->close(root);
         bs->stall(5000000u);
-        return 0u;
+        return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
     }
     efi_puts(con, "[INFO] Model: layers="); efi_put_u64(con, peek_cfg.n_layers);
     efi_puts(con, " dim="); efi_put_u64(con, peek_cfg.dim);
@@ -311,7 +311,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         efi_write_log_file(root);
         root->close(root);
         bs->stall(5000000u);
-        return 0u;
+        return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
     }
 
     bare_pal_t pal;
@@ -336,7 +336,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
         efi_write_log_file(root);
         root->close(root);
         bs->stall(5000000u);
-        return 0u;
+        return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
     }
 
     bare_tokenizer_t tok;
@@ -398,5 +398,5 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     efi_write_log_file(root);
     root->close(root);
     bs->stall(5000000u);
-    return 0u;
+    return 0x8000000000000015ULL; /* EFI_ABORTED: continue BootOrder to UFS Linux */
 }

@@ -8,3 +8,5 @@ build_fs/
 *.bllm
 *.f32
 *.spv
+__pycache__/
+*.pyc

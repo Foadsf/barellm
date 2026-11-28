@@ -6,6 +6,11 @@
   #define EFIAPI
 #endif
 
+#if defined(_WIN32) || defined(_MSC_VER)
+/* Required by PE/COFF x86-64/ARM64 freestanding builds with floating point and -nostdlib */
+int _fltused = 0;
+#endif
+
 #ifdef BARE_EFI_HAS_AARCH64_ASM
 extern uint64_t bare_aarch64_cntvct(void);
 extern uint64_t bare_aarch64_cntfrq(void);

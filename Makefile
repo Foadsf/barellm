@@ -58,7 +58,7 @@ efi-aarch64:
 # Bare-metal UEFI for x86-64 / QEMU OVMF
 efi-x64:
 	clang --target=x86_64-unknown-windows -std=c99 -O3 -mavx2 -mfma \
-	      -ffreestanding -fno-builtin -nostdlib \
+	      -ffreestanding -fno-builtin -nostdlib -mno-stack-arg-probe \
 	      -fuse-ld=lld -Wl,-entry:efi_main,-subsystem:efi_application \
 	      -Iinclude -Icore $(CORE_SRCS) pal/pal_efi.c -o BOOTX64.EFI
 

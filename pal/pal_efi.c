@@ -15,6 +15,16 @@ int _fltused = 0;
 extern uint64_t bare_aarch64_cntvct(void);
 extern uint64_t bare_aarch64_cntfrq(void);
 extern uint64_t bare_aarch64_spin_loop(uint64_t iters);
+extern uint64_t bare_aarch64_current_el(void);
+extern uint64_t bare_aarch64_mpidr(void);
+extern uint64_t bare_aarch64_midr(void);
+extern uint64_t bare_aarch64_at_read(uint64_t va);
+extern void     bare_aarch64_save_mmu(uint64_t out5[5]);
+extern void     bare_aarch64_dcache_clean(uint64_t addr, uint64_t len);
+extern void     bare_aarch64_sev(void);
+extern void     bare_aarch64_wfe(void);
+extern int64_t  bare_psci_cpu_on_smc(uint64_t target_mpidr, uint64_t entry_addr, uint64_t ctx_id);
+extern void     bare_psci_secondary_entry(void);
 #endif
 
 typedef uint64_t efi_status_t;
@@ -156,6 +166,293 @@ static void efi_put_u64(efi_text_out_t *con, uint64_t v) {
     efi_puts(con, out);
 }
 
+static void efi_put_hex(efi_text_out_t *con, uint64_t v) {
+    static const char hx[] = "0123456789abcdef";
+    char out[19];
+    out[0] = '0'; out[1] = 'x';
+    int started = 0, pos = 2;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uint8_t d = (uint8_t)((v >> shift) & 0xFu);
+        if (d != 0u || started || shift == 0) {
+            started = 1;
+            out[pos++] = hx[d];
+        }
+    }
+    out[pos] = '\0';
+    efi_puts(con, out);
+}
+
+#ifdef BARE_EFI_HAS_AARCH64_ASM
+static uint64_t efi_measure_cpu_mhz(uint64_t cnt_freq) {
+    uint64_t iters = 50000000ULL;
+    uint64_t t0 = bare_aarch64_cntvct();
+    (void)bare_aarch64_spin_loop(iters);
+    uint64_t t1 = bare_aarch64_cntvct();
+    uint64_t dt = (t1 > t0) ? (t1 - t0) : 1u;
+    /* 1 dependent SUBS + B.NE per iteration (~1 cycle on A78/A76, ~2 on A55) */
+    return (iters * cnt_freq) / (dt * 1000000ULL);
+}
+
+/* Qualcomm QCS6490/SC7280 EPSS (qcom,cpufreq-epss) MMIO boost:
+   Domain 0 (A55 cpu0..3): 0x18591000
+   Domain 1 (A78 cpu4..6): 0x18592000
+   Domain 2 (A78 cpu7):    0x18593000
+   Protected by AT S1E1R/S1E2R translation probe so unmapped MMIO never faults. */
+static void efi_boost_qcom_epss(efi_text_out_t *con, efi_boot_services_t *bs) {
+    static const uint64_t domains[3] = { 0x18591000ULL, 0x18592000ULL, 0x18593000ULL };
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint64_t base = domains[d];
+        uint64_t par = bare_aarch64_at_read(base);
+        if ((par & 1ULL) != 0ULL) {
+            efi_puts(con, "[EPSS] dom"); efi_put_u64(con, d);
+            efi_puts(con, " @ "); efi_put_hex(con, base);
+            efi_puts(con, " unmapped in UEFI MMU (PAR="); efi_put_hex(con, par);
+            efi_puts(con, ")\n");
+            continue;
+        }
+        volatile uint32_t *regs = (volatile uint32_t *)(uintptr_t)base;
+        uint32_t en = regs[0x00u / 4u];
+        if ((en & 1u) == 0u) {
+            efi_puts(con, "[EPSS] dom"); efi_put_u64(con, d);
+            efi_puts(con, " disabled (REG_ENABLE="); efi_put_hex(con, en);
+            efi_puts(con, ")\n");
+            continue;
+        }
+        uint32_t max_idx = 0u, max_lval = 0u, prev_val = 0u, n_opps = 0u;
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            uint32_t val = regs[(0x100u + i * 4u) / 4u];
+            uint32_t lval = val & 0xFFu;
+            if (lval == 0u || (i > 0u && val == prev_val)) break;
+            prev_val = val;
+            n_opps = i + 1u;
+            if (lval >= max_lval) {
+                max_lval = lval;
+                max_idx = i;
+            }
+        }
+        uint32_t st_before = regs[0x20u / 4u] & 0xFFu;
+        if (n_opps > 0u) {
+            regs[0x320u / 4u] = max_idx;
+            bs->stall(2000u);
+        }
+        uint32_t st_after = regs[0x20u / 4u] & 0xFFu;
+        uint64_t max_mhz = (19200000ULL * (uint64_t)max_lval) / 1000000ULL;
+        efi_puts(con, "[EPSS] dom"); efi_put_u64(con, d);
+        efi_puts(con, " opps="); efi_put_u64(con, n_opps);
+        efi_puts(con, " target_idx="); efi_put_u64(con, max_idx);
+        efi_puts(con, " ("); efi_put_u64(con, max_mhz);
+        efi_puts(con, " MHz) state="); efi_put_u64(con, st_before);
+        efi_puts(con, "->"); efi_put_u64(con, st_after);
+        efi_puts(con, "\n");
+    }
+}
+
+/* PSCI multi-core SMP worker block (offsets 0..48 match psci_aarch64.S!) */
+typedef struct {
+    uint64_t mair;          /* +0  */
+    uint64_t tcr;           /* +8  */
+    uint64_t ttbr0;         /* +16 */
+    uint64_t sctlr;         /* +24 */
+    uint64_t vbar;          /* +32 */
+    uint64_t stack_top;     /* +40 */
+    uint64_t entry_c;       /* +48 */
+    uint64_t cnt_freq;      /* +56 */
+    uint64_t mpidr;         /* +64 */
+    uint64_t midr;          /* +72 */
+    uint64_t est_mhz;       /* +80 */
+    uint32_t ready;         /* +88 */
+    uint32_t shutdown;      /* +92 */
+    uint32_t epoch;         /* +96 */
+    uint32_t done_epoch;    /* +100 */
+    bare_work_fn fn;
+    void        *fn_ctx;
+    size_t       start;
+    size_t       end;
+    uint8_t      pad[64];
+} bare_smp_worker_t;
+
+static bare_smp_worker_t g_workers[4];
+static uint32_t g_n_workers = 0u;
+static uint32_t g_job_epoch = 0u;
+
+static void bare_efi_worker_loop(void *arg) {
+    bare_smp_worker_t *w = (bare_smp_worker_t *)arg;
+    w->midr = bare_aarch64_midr();
+    w->est_mhz = efi_measure_cpu_mhz(w->cnt_freq);
+    __atomic_store_n(&w->ready, 1u, __ATOMIC_RELEASE);
+    bare_aarch64_sev();
+
+    uint32_t seen = 0u;
+    for (;;) {
+        uint32_t ep = __atomic_load_n(&w->epoch, __ATOMIC_ACQUIRE);
+        if (ep == seen) {
+            bare_aarch64_wfe();
+            continue;
+        }
+        seen = ep;
+        if (__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&w->done_epoch, ep, __ATOMIC_RELEASE);
+            bare_aarch64_sev();
+            return; /* returns to bare_psci_cpu_off_smc in psci_aarch64.S */
+        }
+        if (w->fn && w->end > w->start) {
+            w->fn(w->fn_ctx, w->start, w->end);
+        }
+        __atomic_store_n(&w->done_epoch, ep, __ATOMIC_RELEASE);
+        bare_aarch64_sev();
+    }
+}
+
+static void efi_parallel_for(void *pal_ctx, size_t n_tasks, size_t tile_size,
+                             bare_work_fn fn, void *fn_ctx) {
+    (void)pal_ctx;
+    if (!fn || n_tasks == 0u) return;
+    uint32_t nw = g_n_workers;
+    if (nw == 0u || n_tasks <= tile_size) {
+        fn(fn_ctx, 0u, n_tasks);
+        return;
+    }
+
+    uint32_t ep = ++g_job_epoch;
+    if (nw >= 2u) {
+        /* Dispatch strictly across the fast Cortex-A78 workers (zero A55 straggler) */
+        size_t chunk = (n_tasks + nw - 1u) / nw;
+        for (uint32_t i = 0u; i < nw; ++i) {
+            size_t s = (size_t)i * chunk;
+            size_t e = s + chunk;
+            if (s > n_tasks) s = n_tasks;
+            if (e > n_tasks) e = n_tasks;
+            g_workers[i].fn = fn;
+            g_workers[i].fn_ctx = fn_ctx;
+            g_workers[i].start = s;
+            g_workers[i].end = e;
+            __atomic_store_n(&g_workers[i].epoch, ep, __ATOMIC_RELEASE);
+        }
+        bare_aarch64_sev();
+        for (uint32_t i = 0u; i < nw; ++i) {
+            while (__atomic_load_n(&g_workers[i].done_epoch, __ATOMIC_ACQUIRE) != ep) {
+                bare_aarch64_wfe();
+            }
+        }
+    } else {
+        /* Only 1 secondary core online: split 50/50 with BSP */
+        size_t mid = n_tasks / 2u;
+        g_workers[0].fn = fn;
+        g_workers[0].fn_ctx = fn_ctx;
+        g_workers[0].start = mid;
+        g_workers[0].end = n_tasks;
+        __atomic_store_n(&g_workers[0].epoch, ep, __ATOMIC_RELEASE);
+        bare_aarch64_sev();
+        fn(fn_ctx, 0u, mid);
+        while (__atomic_load_n(&g_workers[0].done_epoch, __ATOMIC_ACQUIRE) != ep) {
+            bare_aarch64_wfe();
+        }
+    }
+}
+
+static void efi_smp_init(efi_text_out_t *con, efi_boot_services_t *bs, uint64_t cnt_freq) {
+    uint64_t el = bare_aarch64_current_el();
+    uint64_t bsp_mpidr = bare_aarch64_mpidr() & 0xFF00FFFFFFULL;
+    uint64_t bsp_midr = bare_aarch64_midr();
+    efi_puts(con, "[SMP] BSP EL="); efi_put_u64(con, el);
+    efi_puts(con, " MPIDR="); efi_put_hex(con, bsp_mpidr);
+    efi_puts(con, " MIDR="); efi_put_hex(con, bsp_midr);
+    efi_puts(con, "\n");
+
+    uint64_t entry_va = (uint64_t)(uintptr_t)&bare_psci_secondary_entry;
+    uint64_t entry_par = bare_aarch64_at_read(entry_va);
+    uint64_t entry_pa = (entry_par & 0x0000FFFFFFFFF000ULL) | (entry_va & 0xFFFULL);
+    if ((entry_par & 1ULL) != 0ULL || entry_pa != entry_va) {
+        efi_puts(con, "[SMP] Non-identity MMU map; skipping PSCI SMP\n");
+        return;
+    }
+
+    uint64_t mmu[5];
+    bare_aarch64_save_mmu(mmu);
+    bare_aarch64_dcache_clean(entry_va, 4096u);
+
+    /* QCS6490 Cortex-A78 gold + prime cores */
+    static const uint64_t a78_mpidrs[4] = { 0x400ULL, 0x500ULL, 0x600ULL, 0x700ULL };
+    bare_memset(g_workers, 0, sizeof(g_workers));
+    g_n_workers = 0u;
+    g_job_epoch = 0u;
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint64_t target = a78_mpidrs[i];
+        if (target == bsp_mpidr) continue;
+
+        uint64_t stack_addr = 0u;
+        if (bs->allocate_pages(0u, 2u, 16u, &stack_addr) != 0u) {
+            efi_puts(con, "[SMP] Stack alloc failed for "); efi_put_hex(con, target);
+            efi_puts(con, "\n");
+            continue;
+        }
+        bare_smp_worker_t *w = &g_workers[g_n_workers];
+        w->mair      = mmu[0];
+        w->tcr       = mmu[1];
+        w->ttbr0     = mmu[2];
+        w->sctlr     = mmu[3];
+        w->vbar      = mmu[4];
+        w->stack_top = (stack_addr + 16u * 4096u) & ~15ULL;
+        w->entry_c   = (uint64_t)(uintptr_t)&bare_efi_worker_loop;
+        w->cnt_freq  = cnt_freq;
+        w->mpidr     = target;
+        bare_aarch64_dcache_clean((uint64_t)(uintptr_t)w, sizeof(*w));
+
+        int64_t rc = bare_psci_cpu_on_smc(target, entry_pa, (uint64_t)(uintptr_t)w);
+        if (rc != 0) {
+            efi_puts(con, "[SMP] PSCI CPU_ON "); efi_put_hex(con, target);
+            efi_puts(con, " failed rc="); efi_put_hex(con, (uint64_t)rc);
+            efi_puts(con, "\n");
+            continue;
+        }
+        uint32_t ok = 0u;
+        for (uint32_t ms = 0u; ms < 500u; ++ms) {
+            if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE) != 0u) {
+                ok = 1u;
+                break;
+            }
+            bs->stall(1000u);
+        }
+        if (ok) {
+            efi_puts(con, "[SMP] Core "); efi_put_hex(con, target);
+            efi_puts(con, " ONLINE | MIDR="); efi_put_hex(con, w->midr);
+            efi_puts(con, " | Est. Clock="); efi_put_u64(con, w->est_mhz);
+            efi_puts(con, " MHz\n");
+            g_n_workers++;
+        } else {
+            efi_puts(con, "[SMP] Core "); efi_put_hex(con, target);
+            efi_puts(con, " timed out waiting for ready\n");
+        }
+    }
+    efi_puts(con, "[SMP] Active A78 workers="); efi_put_u64(con, g_n_workers);
+    efi_puts(con, "\n");
+}
+
+static void efi_smp_shutdown(efi_text_out_t *con, efi_boot_services_t *bs) {
+    if (g_n_workers == 0u) return;
+    uint32_t ep = ++g_job_epoch;
+    for (uint32_t i = 0u; i < g_n_workers; ++i) {
+        __atomic_store_n(&g_workers[i].shutdown, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_workers[i].epoch, ep, __ATOMIC_RELEASE);
+    }
+    bare_aarch64_sev();
+    for (uint32_t ms = 0u; ms < 200u; ++ms) {
+        uint32_t all_done = 1u;
+        for (uint32_t i = 0u; i < g_n_workers; ++i) {
+            if (__atomic_load_n(&g_workers[i].done_epoch, __ATOMIC_ACQUIRE) != ep) {
+                all_done = 0u;
+            }
+        }
+        if (all_done) break;
+        bs->stall(1000u);
+    }
+    bs->stall(20000u); /* let secondary cores execute PSCI CPU_OFF cleanly */
+    efi_puts(con, "[SMP] Secondary A78 cores powered off via PSCI CPU_OFF\n");
+    g_n_workers = 0u;
+}
+#endif
+
 static void efi_putc_cb(void *vctx, char c) {
     char s[2] = { c, '\0' };
     efi_puts((efi_text_out_t *)vctx, s);
@@ -190,17 +487,18 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
 
 #ifdef BARE_EFI_HAS_AARCH64_ASM
     uint64_t cnt_freq = bare_aarch64_cntfrq();
-    /* VER-03: Audit EDK2 boot CPU frequency via CNTVCT_EL0 / CNTFRQ_EL0 */
+    /* VER-03: Audit EDK2 boot CPU frequency BEFORE EPSS boost */
     {
-        uint64_t iters = 50000000ULL;
-        uint64_t t0 = bare_aarch64_cntvct();
-        (void)bare_aarch64_spin_loop(iters);
-        uint64_t t1 = bare_aarch64_cntvct();
-        uint64_t dt = (t1 > t0) ? (t1 - t0) : 1u;
-        /* Each spin iteration executes 1 dependent SUBS + B.NE (~1 cycle on A78/A76) */
-        uint64_t est_mhz = (iters * cnt_freq) / (dt * 1000000ULL);
+        uint64_t mhz_before = efi_measure_cpu_mhz(cnt_freq);
         efi_puts(con, "[VER-03] CNTFRQ_EL0="); efi_put_u64(con, cnt_freq);
-        efi_puts(con, " Hz | Est. CPU Clock="); efi_put_u64(con, est_mhz);
+        efi_puts(con, " Hz | Boot CPU Clock (before EPSS)="); efi_put_u64(con, mhz_before);
+        efi_puts(con, " MHz\n");
+    }
+    /* Boost all 3 Qualcomm QCS6490 EPSS clock domains (A55 / A78 / A78 Prime) */
+    efi_boost_qcom_epss(con, bs);
+    {
+        uint64_t mhz_after = efi_measure_cpu_mhz(cnt_freq);
+        efi_puts(con, "[VER-03] Boot CPU Clock (after EPSS)="); efi_put_u64(con, mhz_after);
         efi_puts(con, " MHz\n");
     }
 #endif
@@ -321,7 +619,12 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     pal.work_arena.offset   = 0u;
     pal.weight_blob         = (const uint8_t *)(uintptr_t)weight_addr;
     pal.weight_bytes        = (size_t)fsize;
+#ifdef BARE_EFI_HAS_AARCH64_ASM
+    efi_smp_init(con, bs, cnt_freq);
+    pal.parallel_for        = (g_n_workers > 0u) ? efi_parallel_for : NULL;
+#else
     pal.parallel_for        = NULL;
+#endif
     pal.console_putc        = efi_putc_cb;
     pal.monotonic_ticks     = NULL;
     pal.tick_freq_hz        = NULL;
@@ -333,6 +636,9 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     bare_engine_t eng;
     if (bare_engine_init(&eng, &pal, &be) != BARE_OK) {
         efi_puts(con, "ERR: bare_engine_init failed\n");
+#ifdef BARE_EFI_HAS_AARCH64_ASM
+        efi_smp_shutdown(con, bs);
+#endif
         efi_write_log_file(root);
         root->close(root);
         bs->stall(5000000u);
@@ -391,6 +697,7 @@ efi_status_t EFIAPI efi_main(efi_handle_t image, efi_system_table_t *st) {
     efi_puts(con, "\n[PERF] Generated "); efi_put_u64(con, produced);
     efi_puts(con, " tokens in "); efi_put_u64(con, gen_ms);
     efi_puts(con, " ms\n");
+    efi_smp_shutdown(con, bs);
 #else
     efi_puts(con, "\n");
 #endif

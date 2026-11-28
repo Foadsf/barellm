@@ -72,7 +72,13 @@ typedef struct {
                                           uint64_t pages, uint64_t *memory);
     void *fn3, *fn4, *fn5;
     efi_status_t (EFIAPI *free_pool)(void *buf);
-    void *fn7, *fn8, *fn9, *fn10, *fn11, *fn12;
+    efi_status_t (EFIAPI *create_event)(uint32_t type, uint64_t notify_tpl,
+                                        void *notify_fn, void *notify_ctx, void **event);
+    void *fn8;
+    efi_status_t (EFIAPI *wait_for_event)(uint64_t n_events, void **events, uint64_t *index);
+    void *fn10;
+    efi_status_t (EFIAPI *close_event)(void *event);
+    void *fn12;
     void *fn13, *fn14, *fn15;
     efi_status_t (EFIAPI *handle_protocol)(efi_handle_t handle, const efi_guid_t *guid,
                                            void **iface);
@@ -87,6 +93,20 @@ typedef struct {
                                                 efi_handle_t **handles);
     efi_status_t (EFIAPI *locate_protocol)(const efi_guid_t *guid, void *reg, void **iface);
 } efi_boot_services_t;
+
+typedef struct {
+    efi_status_t (EFIAPI *get_number_of_processors)(void *self, uint64_t *n_procs,
+                                                    uint64_t *n_enabled);
+    efi_status_t (EFIAPI *get_processor_info)(void *self, uint64_t proc_num, void *info_buf);
+    efi_status_t (EFIAPI *startup_all_aps)(void *self, void (EFIAPI *proc)(void *arg),
+                                           uint8_t single_thread, void *wait_event,
+                                           uint64_t timeout_us, void *arg,
+                                           uint64_t **failed_list);
+    efi_status_t (EFIAPI *startup_this_ap)(void *self, void (EFIAPI *proc)(void *arg),
+                                           uint64_t proc_num, void *wait_event,
+                                           uint64_t timeout_us, void *arg,
+                                           uint8_t *finished);
+} efi_mp_services_t;
 
 typedef struct {
     efi_table_hdr_t hdr;
@@ -189,8 +209,10 @@ static uint64_t efi_measure_cpu_mhz(uint64_t cnt_freq) {
     (void)bare_aarch64_spin_loop(iters);
     uint64_t t1 = bare_aarch64_cntvct();
     uint64_t dt = (t1 > t0) ? (t1 - t0) : 1u;
-    /* 1 dependent SUBS + B.NE per iteration (~1 cycle on A78/A76, ~2 on A55) */
-    return (iters * cnt_freq) / (dt * 1000000ULL);
+    /* Cortex-A55 (MIDR part 0xD05) executes SUBS+B.NE in 2 cycles/iter; A78/A76 (0xD41/0xD0B) in 1 cycle/iter */
+    uint64_t part = (bare_aarch64_midr() >> 4) & 0xFFFu;
+    uint64_t cpi = (part == 0xD05u) ? 2ULL : 1ULL;
+    return (iters * cpi * cnt_freq) / (dt * 1000000ULL);
 }
 
 /* Qualcomm QCS6490/SC7280 EPSS (qcom,cpufreq-epss) MMIO boost:
@@ -272,8 +294,13 @@ typedef struct {
 } bare_smp_worker_t;
 
 static bare_smp_worker_t g_workers[4];
+static uint32_t g_online_slots[4];
 static uint32_t g_n_workers = 0u;
 static uint32_t g_job_epoch = 0u;
+static efi_mp_services_t *g_mp_proto = NULL;
+static void *g_mp_event = NULL;
+static uint32_t g_mp_mode = 0u; /* 0=none, 1=psci, 2=mp_async, 3=mp_blocking */
+static uint64_t g_cnt_freq_global = 0u;
 
 static void bare_efi_worker_loop(void *arg) {
     bare_smp_worker_t *w = (bare_smp_worker_t *)arg;
@@ -293,13 +320,48 @@ static void bare_efi_worker_loop(void *arg) {
         if (__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE) != 0u) {
             __atomic_store_n(&w->done_epoch, ep, __ATOMIC_RELEASE);
             bare_aarch64_sev();
-            return; /* returns to bare_psci_cpu_off_smc in psci_aarch64.S */
+            return;
         }
         if (w->fn && w->end > w->start) {
             w->fn(w->fn_ctx, w->start, w->end);
         }
         __atomic_store_n(&w->done_epoch, ep, __ATOMIC_RELEASE);
         bare_aarch64_sev();
+    }
+}
+
+static void EFIAPI efi_mp_persistent_cb(void *arg) {
+    (void)arg;
+    uint64_t mpidr = bare_aarch64_mpidr() & 0xFF00FFFFFFULL;
+    if (mpidr == 0x400ULL || mpidr == 0x500ULL || mpidr == 0x600ULL || mpidr == 0x700ULL) {
+        uint32_t slot = (uint32_t)((mpidr >> 8) - 4u);
+        g_workers[slot].mpidr = mpidr;
+        g_workers[slot].cnt_freq = g_cnt_freq_global;
+        bare_efi_worker_loop(&g_workers[slot]);
+    }
+}
+
+static void EFIAPI efi_mp_probe_cb(void *arg) {
+    (void)arg;
+    uint64_t mpidr = bare_aarch64_mpidr() & 0xFF00FFFFFFULL;
+    if (mpidr == 0x400ULL || mpidr == 0x500ULL || mpidr == 0x600ULL || mpidr == 0x700ULL) {
+        uint32_t slot = (uint32_t)((mpidr >> 8) - 4u);
+        g_workers[slot].mpidr = mpidr;
+        g_workers[slot].midr = bare_aarch64_midr();
+        g_workers[slot].est_mhz = efi_measure_cpu_mhz(g_cnt_freq_global);
+        __atomic_store_n(&g_workers[slot].ready, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void EFIAPI efi_mp_blocking_cb(void *arg) {
+    (void)arg;
+    uint64_t mpidr = bare_aarch64_mpidr() & 0xFF00FFFFFFULL;
+    if (mpidr == 0x400ULL || mpidr == 0x500ULL || mpidr == 0x600ULL || mpidr == 0x700ULL) {
+        uint32_t slot = (uint32_t)((mpidr >> 8) - 4u);
+        bare_smp_worker_t *w = &g_workers[slot];
+        if (w->fn && w->end > w->start) {
+            w->fn(w->fn_ctx, w->start, w->end);
+        }
     }
 }
 
@@ -313,38 +375,59 @@ static void efi_parallel_for(void *pal_ctx, size_t n_tasks, size_t tile_size,
         return;
     }
 
+    if (g_mp_mode == 3u && g_mp_proto) {
+        size_t chunk = (n_tasks + nw - 1u) / nw;
+        for (uint32_t i = 0u; i < 4u; ++i) { g_workers[i].fn = NULL; g_workers[i].start = 0u; g_workers[i].end = 0u; }
+        for (uint32_t i = 0u; i < nw; ++i) {
+            bare_smp_worker_t *w = &g_workers[g_online_slots[i]];
+            size_t s = (size_t)i * chunk;
+            size_t e = s + chunk;
+            if (s > n_tasks) s = n_tasks;
+            if (e > n_tasks) e = n_tasks;
+            w->fn = fn;
+            w->fn_ctx = fn_ctx;
+            w->start = s;
+            w->end = e;
+        }
+        g_mp_proto->startup_all_aps(g_mp_proto, efi_mp_blocking_cb, 0u, NULL, 0u, NULL, NULL);
+        return;
+    }
+
     uint32_t ep = ++g_job_epoch;
     if (nw >= 2u) {
         /* Dispatch strictly across the fast Cortex-A78 workers (zero A55 straggler) */
         size_t chunk = (n_tasks + nw - 1u) / nw;
         for (uint32_t i = 0u; i < nw; ++i) {
+            bare_smp_worker_t *w = &g_workers[g_online_slots[i]];
             size_t s = (size_t)i * chunk;
             size_t e = s + chunk;
             if (s > n_tasks) s = n_tasks;
             if (e > n_tasks) e = n_tasks;
-            g_workers[i].fn = fn;
-            g_workers[i].fn_ctx = fn_ctx;
-            g_workers[i].start = s;
-            g_workers[i].end = e;
-            __atomic_store_n(&g_workers[i].epoch, ep, __ATOMIC_RELEASE);
+            w->fn = fn;
+            w->fn_ctx = fn_ctx;
+            w->start = s;
+            w->end = e;
+            __atomic_store_n(&w->epoch, ep, __ATOMIC_RELEASE);
         }
         bare_aarch64_sev();
         for (uint32_t i = 0u; i < nw; ++i) {
-            while (__atomic_load_n(&g_workers[i].done_epoch, __ATOMIC_ACQUIRE) != ep) {
+            bare_smp_worker_t *w = &g_workers[g_online_slots[i]];
+            while (__atomic_load_n(&w->done_epoch, __ATOMIC_ACQUIRE) != ep) {
                 bare_aarch64_wfe();
             }
         }
     } else {
         /* Only 1 secondary core online: split 50/50 with BSP */
+        bare_smp_worker_t *w = &g_workers[g_online_slots[0]];
         size_t mid = n_tasks / 2u;
-        g_workers[0].fn = fn;
-        g_workers[0].fn_ctx = fn_ctx;
-        g_workers[0].start = mid;
-        g_workers[0].end = n_tasks;
-        __atomic_store_n(&g_workers[0].epoch, ep, __ATOMIC_RELEASE);
+        w->fn = fn;
+        w->fn_ctx = fn_ctx;
+        w->start = mid;
+        w->end = n_tasks;
+        __atomic_store_n(&w->epoch, ep, __ATOMIC_RELEASE);
         bare_aarch64_sev();
         fn(fn_ctx, 0u, mid);
-        while (__atomic_load_n(&g_workers[0].done_epoch, __ATOMIC_ACQUIRE) != ep) {
+        while (__atomic_load_n(&w->done_epoch, __ATOMIC_ACQUIRE) != ep) {
             bare_aarch64_wfe();
         }
     }
@@ -359,6 +442,95 @@ static void efi_smp_init(efi_text_out_t *con, efi_boot_services_t *bs, uint64_t 
     efi_puts(con, " MIDR="); efi_put_hex(con, bsp_midr);
     efi_puts(con, "\n");
 
+    bare_memset(g_workers, 0, sizeof(g_workers));
+    g_n_workers = 0u;
+    g_job_epoch = 0u;
+    g_mp_proto = NULL;
+    g_mp_event = NULL;
+    g_mp_mode = 0u;
+    g_cnt_freq_global = cnt_freq;
+
+    /* Path 1: UEFI EFI_MP_SERVICES_PROTOCOL (canonical when EDK2 already powered on APs) */
+    const efi_guid_t mp_guid = {
+        0x3fdda605u, 0xa76eu, 0x4f46u,
+        { 0xadu, 0x29u, 0x12u, 0xf4u, 0x53u, 0x1bu, 0x3du, 0x08u }
+    };
+    void *mp_raw = NULL;
+    if (bs->locate_protocol(&mp_guid, NULL, &mp_raw) == 0u && mp_raw) {
+        g_mp_proto = (efi_mp_services_t *)mp_raw;
+        uint64_t n_procs = 0u, n_enabled = 0u;
+        g_mp_proto->get_number_of_processors(g_mp_proto, &n_procs, &n_enabled);
+        efi_puts(con, "[SMP] EFI_MP_SERVICES found: procs="); efi_put_u64(con, n_procs);
+        efi_puts(con, " enabled="); efi_put_u64(con, n_enabled);
+        efi_puts(con, "\n");
+
+        /* Try non-blocking persistent worker pool first (zero per-matmul UEFI overhead!) */
+        if (bs->create_event(0u, 8u, NULL, NULL, &g_mp_event) == 0u && g_mp_event) {
+            efi_status_t st = g_mp_proto->startup_all_aps(
+                g_mp_proto, efi_mp_persistent_cb, 0u, g_mp_event, 0u, NULL, NULL);
+            if (st == 0u) {
+                for (uint32_t ms = 0u; ms < 500u; ++ms) {
+                    uint32_t cnt = 0u;
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        if (__atomic_load_n(&g_workers[s].ready, __ATOMIC_ACQUIRE) != 0u) cnt++;
+                    }
+                    if (cnt == 4u) break;
+                    bs->stall(1000u);
+                }
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    if (__atomic_load_n(&g_workers[s].ready, __ATOMIC_ACQUIRE) != 0u) {
+                        g_online_slots[g_n_workers++] = s;
+                        efi_puts(con, "[SMP] MP-Async Core "); efi_put_hex(con, g_workers[s].mpidr);
+                        efi_puts(con, " ONLINE | MIDR="); efi_put_hex(con, g_workers[s].midr);
+                        efi_puts(con, " | Est. Clock="); efi_put_u64(con, g_workers[s].est_mhz);
+                        efi_puts(con, " MHz\n");
+                    }
+                }
+                if (g_n_workers > 0u) {
+                    g_mp_mode = 2u;
+                    efi_puts(con, "[SMP] Active A78 workers="); efi_put_u64(con, g_n_workers);
+                    efi_puts(con, " (EFI_MP_SERVICES async pool)\n");
+                    return;
+                }
+                bs->close_event(g_mp_event);
+                g_mp_event = NULL;
+            } else {
+                efi_puts(con, "[SMP] MP-Async StartupAllAPs rc="); efi_put_hex(con, st);
+                efi_puts(con, "; trying blocking mode\n");
+                bs->close_event(g_mp_event);
+                g_mp_event = NULL;
+            }
+        }
+
+        /* Fallback: blocking StartupAllAPs */
+        bare_memset(g_workers, 0, sizeof(g_workers));
+        efi_status_t st2 = g_mp_proto->startup_all_aps(
+            g_mp_proto, efi_mp_probe_cb, 0u, NULL, 0u, NULL, NULL);
+        if (st2 == 0u) {
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                if (__atomic_load_n(&g_workers[s].ready, __ATOMIC_ACQUIRE) != 0u) {
+                    g_online_slots[g_n_workers++] = s;
+                    efi_puts(con, "[SMP] MP-Block Core "); efi_put_hex(con, g_workers[s].mpidr);
+                    efi_puts(con, " ONLINE | MIDR="); efi_put_hex(con, g_workers[s].midr);
+                    efi_puts(con, " | Est. Clock="); efi_put_u64(con, g_workers[s].est_mhz);
+                    efi_puts(con, " MHz\n");
+                }
+            }
+            if (g_n_workers > 0u) {
+                g_mp_mode = 3u;
+                efi_puts(con, "[SMP] Active A78 workers="); efi_put_u64(con, g_n_workers);
+                efi_puts(con, " (EFI_MP_SERVICES blocking)\n");
+                return;
+            }
+        } else {
+            efi_puts(con, "[SMP] MP-Block StartupAllAPs rc="); efi_put_hex(con, st2);
+            efi_puts(con, "\n");
+        }
+    } else {
+        efi_puts(con, "[SMP] EFI_MP_SERVICES not present; trying PSCI CPU_ON\n");
+    }
+
+    /* Path 2: Raw ARM64 PSCI CPU_ON (when secondary cores are powered off) */
     uint64_t entry_va = (uint64_t)(uintptr_t)&bare_psci_secondary_entry;
     uint64_t entry_par = bare_aarch64_at_read(entry_va);
     uint64_t entry_pa = (entry_par & 0x0000FFFFFFFFF000ULL) | (entry_va & 0xFFFULL);
@@ -371,23 +543,14 @@ static void efi_smp_init(efi_text_out_t *con, efi_boot_services_t *bs, uint64_t 
     bare_aarch64_save_mmu(mmu);
     bare_aarch64_dcache_clean(entry_va, 4096u);
 
-    /* QCS6490 Cortex-A78 gold + prime cores */
     static const uint64_t a78_mpidrs[4] = { 0x400ULL, 0x500ULL, 0x600ULL, 0x700ULL };
-    bare_memset(g_workers, 0, sizeof(g_workers));
-    g_n_workers = 0u;
-    g_job_epoch = 0u;
-
     for (uint32_t i = 0u; i < 4u; ++i) {
         uint64_t target = a78_mpidrs[i];
         if (target == bsp_mpidr) continue;
 
         uint64_t stack_addr = 0u;
-        if (bs->allocate_pages(0u, 2u, 16u, &stack_addr) != 0u) {
-            efi_puts(con, "[SMP] Stack alloc failed for "); efi_put_hex(con, target);
-            efi_puts(con, "\n");
-            continue;
-        }
-        bare_smp_worker_t *w = &g_workers[g_n_workers];
+        if (bs->allocate_pages(0u, 2u, 16u, &stack_addr) != 0u) continue;
+        bare_smp_worker_t *w = &g_workers[i];
         w->mair      = mmu[0];
         w->tcr       = mmu[1];
         w->ttbr0     = mmu[2];
@@ -408,47 +571,54 @@ static void efi_smp_init(efi_text_out_t *con, efi_boot_services_t *bs, uint64_t 
         }
         uint32_t ok = 0u;
         for (uint32_t ms = 0u; ms < 500u; ++ms) {
-            if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE) != 0u) {
-                ok = 1u;
-                break;
-            }
+            if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE) != 0u) { ok = 1u; break; }
             bs->stall(1000u);
         }
         if (ok) {
-            efi_puts(con, "[SMP] Core "); efi_put_hex(con, target);
+            g_online_slots[g_n_workers++] = i;
+            efi_puts(con, "[SMP] PSCI Core "); efi_put_hex(con, target);
             efi_puts(con, " ONLINE | MIDR="); efi_put_hex(con, w->midr);
             efi_puts(con, " | Est. Clock="); efi_put_u64(con, w->est_mhz);
             efi_puts(con, " MHz\n");
-            g_n_workers++;
-        } else {
-            efi_puts(con, "[SMP] Core "); efi_put_hex(con, target);
-            efi_puts(con, " timed out waiting for ready\n");
         }
     }
+    if (g_n_workers > 0u) g_mp_mode = 1u;
     efi_puts(con, "[SMP] Active A78 workers="); efi_put_u64(con, g_n_workers);
     efi_puts(con, "\n");
 }
 
 static void efi_smp_shutdown(efi_text_out_t *con, efi_boot_services_t *bs) {
     if (g_n_workers == 0u) return;
+    if (g_mp_mode == 3u) {
+        g_n_workers = 0u;
+        return;
+    }
     uint32_t ep = ++g_job_epoch;
     for (uint32_t i = 0u; i < g_n_workers; ++i) {
-        __atomic_store_n(&g_workers[i].shutdown, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_workers[i].epoch, ep, __ATOMIC_RELEASE);
+        bare_smp_worker_t *w = &g_workers[g_online_slots[i]];
+        __atomic_store_n(&w->shutdown, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->epoch, ep, __ATOMIC_RELEASE);
     }
     bare_aarch64_sev();
-    for (uint32_t ms = 0u; ms < 200u; ++ms) {
+    for (uint32_t ms = 0u; ms < 500u; ++ms) {
         uint32_t all_done = 1u;
         for (uint32_t i = 0u; i < g_n_workers; ++i) {
-            if (__atomic_load_n(&g_workers[i].done_epoch, __ATOMIC_ACQUIRE) != ep) {
-                all_done = 0u;
-            }
+            bare_smp_worker_t *w = &g_workers[g_online_slots[i]];
+            if (__atomic_load_n(&w->done_epoch, __ATOMIC_ACQUIRE) != ep) all_done = 0u;
         }
         if (all_done) break;
         bs->stall(1000u);
     }
-    bs->stall(20000u); /* let secondary cores execute PSCI CPU_OFF cleanly */
-    efi_puts(con, "[SMP] Secondary A78 cores powered off via PSCI CPU_OFF\n");
+    if (g_mp_mode == 2u && g_mp_event) {
+        uint64_t idx = 0u;
+        bs->wait_for_event(1u, &g_mp_event, &idx);
+        bs->close_event(g_mp_event);
+        g_mp_event = NULL;
+        efi_puts(con, "[SMP] APs cleanly returned to EFI_MP_SERVICES\n");
+    } else if (g_mp_mode == 1u) {
+        bs->stall(20000u);
+        efi_puts(con, "[SMP] Secondary A78 cores powered off via PSCI CPU_OFF\n");
+    }
     g_n_workers = 0u;
 }
 #endif

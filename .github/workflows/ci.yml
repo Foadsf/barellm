@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains and headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc clang lld libvulkan-dev python3-numpy file
+
+      - name: VER-01 Freestanding symbol audit (GCC & Clang)
+        run: |
+          make verify-freestanding CC=gcc
+          make verify-freestanding CC=clang
+
+      - name: VER-02 Numerical fidelity & BTOK BPE verification (GCC & Clang)
+        run: |
+          make verify-mvp CC=gcc
+          make clean
+          make verify-mvp CC=clang
+
+      - name: Build hosted OpenCL + Vulkan dynamic GPU backends
+        run: |
+          make clean
+          make gpu CC=gcc
+          make clean
+          make gpu CC=clang
+
+      - name: Build bare-metal UEFI applications (BOOTAA64.EFI & BOOTX64.EFI)
+        run: |
+          make efi-aarch64
+          make efi-x64
+          file BOOTAA64.EFI BOOTX64.EFI
+
+      - name: Verify Python tools syntax & synthetic BF16 safetensors export
+        run: |
+          python3 -m py_compile tools/export_qwen3_bllm.py tools/verify_mvp.py
+          python3 - << 'PYEOF'
+          import json, os, struct, subprocess, tempfile
+          import numpy as np
+
+          with tempfile.TemporaryDirectory() as d:
+              cfg = {
+                  "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 1,
+                  "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 32,
+                  "vocab_size": 320, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
+                  "tie_word_embeddings": True, "eos_token_id": 319
+              }
+              open(os.path.join(d, "config.json"), "w").write(json.dumps(cfg))
+              bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+              cs = list(bs)
+              n = 0
+              for b in range(256):
+                  if b not in bs:
+                      bs.append(b); cs.append(256 + n); n += 1
+              b2u = {b: chr(c) for b, c in zip(bs, cs)}
+              vocab = {b2u[b]: b for b in range(256)}
+              vocab["Hi"] = 256
+              tj = {
+                  "model": {"vocab": vocab, "merges": ["H i"]},
+                  "added_tokens": [
+                      {"id": 318, "content": "<|im_start|>", "special": True},
+                      {"id": 319, "content": "<|im_end|>", "special": True},
+                  ],
+              }
+              open(os.path.join(d, "tokenizer.json"), "w").write(json.dumps(tj))
+              rng = np.random.default_rng(7)
+              tensors = {
+                  "model.embed_tokens.weight": rng.standard_normal((320, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.input_layernorm.weight": np.ones(64, dtype=np.float32),
+                  "model.layers.0.self_attn.q_proj.weight": rng.standard_normal((64, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.self_attn.k_proj.weight": rng.standard_normal((64, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.self_attn.v_proj.weight": rng.standard_normal((64, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.self_attn.q_norm.weight": np.ones(32, dtype=np.float32),
+                  "model.layers.0.self_attn.k_norm.weight": np.ones(32, dtype=np.float32),
+                  "model.layers.0.self_attn.o_proj.weight": rng.standard_normal((64, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.post_attention_layernorm.weight": np.ones(64, dtype=np.float32),
+                  "model.layers.0.mlp.gate_proj.weight": rng.standard_normal((128, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.mlp.up_proj.weight": rng.standard_normal((128, 64)).astype(np.float32) * 0.05,
+                  "model.layers.0.mlp.down_proj.weight": rng.standard_normal((64, 128)).astype(np.float32) * 0.05,
+                  "model.norm.weight": np.ones(64, dtype=np.float32),
+              }
+              hdr, blob = {}, bytearray()
+              for name, arr in tensors.items():
+                  s0 = len(blob)
+                  blob.extend((arr.view(np.uint32) >> 16).astype("<u2").tobytes())
+                  hdr[name] = {"dtype": "BF16", "shape": list(arr.shape), "data_offsets": [s0, len(blob)]}
+              hb = json.dumps(hdr).encode("utf-8")
+              with open(os.path.join(d, "model.safetensors"), "wb") as f:
+                  f.write(struct.pack("<Q", len(hb)) + hb + blob)
+              out = os.path.join(d, "hf_test.bllm")
+              subprocess.run(["python3", "tools/export_qwen3_bllm.py", d, out, "--max-seq", "64"], check=True)
+              subprocess.run(["./barellm", "--model", out, "--tok-roundtrip", "--prompt", "<|im_start|>Hi!<|im_end|>"], check=True)
+              subprocess.run(["./barellm", "--model", out, "--steps", "8", "--threads", "2"], check=True)
+          PYEOF
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build hosted CPU & OpenCL binaries with MSVC
+        shell: cmd
+        run: |
+          build.bat
+          build.bat ocl

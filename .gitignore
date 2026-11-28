@@ -1,0 +1,10 @@
+barellm
+barellm.exe
+BOOTAA64.EFI
+BOOTX64.EFI
+build_fs/
+*.o
+*.obj
+*.bllm
+*.f32
+*.spv
